@@ -18,6 +18,7 @@ import android.text.SpannableString
 import android.text.Spanned
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.text.style.CharacterStyle
 import android.text.style.MetricAffectingSpan
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -58,6 +59,7 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.imageResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalDensity
@@ -142,6 +144,7 @@ private val arabicFontNames = mapOf(
 )
 
 private fun buildFonts(context: Context): List<FontStyle> {
+    if (arabicFace == null) arabicFace = try { Typeface.createFromAsset(context.assets, "fonts/DejaVuSans.ttf") } catch (_: Exception) { null }
     val sys = listOf(
         FontStyle("آلة كاتبة", "Typewriter", Typeface.MONOSPACE),
         FontStyle("كورير", "Courier", Typeface.create("serif-monospace", Typeface.NORMAL)),
@@ -303,14 +306,15 @@ fun TypewriterApp(context: Context) {
                 }
                 var acc = if (clearFirst) "" else body
                 body = acc
-                for (ch in draft.take(MAX_CHARS)) {
-                    if (acc.length >= MAX_CHARS) break
+                for ((ca, cb) in clusters(draft)) {
+                    val ch = draft.substring(ca, cb)
+                    if (acc.length + ch.length > MAX_CHARS) break
                     val prev = acc
                     acc += ch
                     body = acc
                     if (sounds) typeFeedback(prev, acc)
                     val base = 1000f / speed.coerceAtLeast(1f)
-                    val extra = when (ch) { '\n' -> 2.5f; '.', '،', '!', '؟', '?', ':' -> 1.7f; ' ' -> 1.1f; else -> 1f }
+                    val extra = when (ch) { "\n" -> 2.5f; ".", "،", "!", "؟", "?", ":" -> 1.7f; " " -> 1.1f; else -> 1f }
                     delay((base * (0.75f + 0.5f * Random.nextFloat()) * extra).toLong().coerceAtLeast(5L))
                 }
             } finally { playing = false; countdown = null }
@@ -319,7 +323,7 @@ fun TypewriterApp(context: Context) {
     fun saveLetter() {
         stopRun()
         if (body.isBlank()) return
-        val title = body.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(32) ?: t("رسالة بلا عنوان", "Untitled letter")
+        val title = body.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.let { safeTake(it, 32) } ?: t("رسالة بلا عنوان", "Untitled letter")
         val n = Note(System.currentTimeMillis(), title, body, System.currentTimeMillis(), paper, font, ink, signed)
         notes = listOf(n) + notes
         saveNotes(prefs, notes)
@@ -415,9 +419,9 @@ fun TypewriterApp(context: Context) {
     }
 }
 
-/** One span per letter: its own ink strength, a tiny baseline shift and a tiny tilt, derived from position + letter so nothing shimmers. */
-private class InkSpan(private val k: Float, private val shift: Int, private val skew: Float) : MetricAffectingSpan() {
-    override fun updateMeasureState(tp: TextPaint) {}
+/** Per-letter (Latin) or per-word (Arabic) ink variation. CharacterStyle - not MetricAffectingSpan - so the text shaper
+ *  never splits a run: Arabic letters keep joining. Arabic words get ONE span so their letters stay connected. */
+private class InkSpan(private val k: Float, private val shift: Int, private val skew: Float) : CharacterStyle() {
     override fun updateDrawState(tp: TextPaint) {
         tp.alpha = (tp.alpha * k).toInt().coerceIn(40, 255)
         tp.baselineShift += shift
@@ -425,22 +429,98 @@ private class InkSpan(private val k: Float, private val shift: Int, private val 
     }
 }
 
+private fun isArabicCh(c: Char): Boolean {
+    val x = c.code
+    return x in 0x0600..0x06FF || x in 0x0750..0x077F || x in 0x08A0..0x08FF || x in 0xFB50..0xFDFF || x in 0xFE70..0xFEFF
+}
+
+/** Grapheme clusters (an emoji, a flag, a skin-tone / ZWJ sequence, a letter + its marks) as [start, end) pairs inside [from, to). */
+private fun clusters(text: CharSequence, from: Int = 0, to: Int = text.length): List<Pair<Int, Int>> {
+    val out = ArrayList<Pair<Int, Int>>()
+    if (to <= from) return out
+    try {
+        val bi = android.icu.text.BreakIterator.getCharacterInstance()
+        bi.setText(text.subSequence(from, to).toString())
+        var a = bi.first(); var b = bi.next()
+        while (b != android.icu.text.BreakIterator.DONE) { out.add((from + a) to (from + b)); a = b; b = bi.next() }
+    } catch (_: Exception) {
+        var k = from
+        while (k < to) { val n = Character.charCount(Character.codePointAt(text, k)); out.add(k to minOf(k + n, to)); k += n }
+    }
+    return out
+}
+
+private fun isEmojiLike(text: CharSequence, a: Int, b: Int): Boolean {
+    var k = a
+    while (k < b) {
+        val cp = Character.codePointAt(text, k)
+        if (cp >= 0x10000 || cp in 0x2190..0x2BFF || cp == 0xFE0F || cp == 0x200D || cp == 0x20E3) return true
+        k += Character.charCount(cp)
+    }
+    return false
+}
+
+/** Cut to at most n UTF-16 units without splitting an emoji / surrogate pair. */
+private fun safeTake(s: String, n: Int): String {
+    if (s.length <= n) return s
+    var e = n
+    if (e > 0 && Character.isHighSurrogate(s[e - 1])) e--
+    return s.substring(0, e)
+}
+
 private fun inkSpanned(text: CharSequence, jitter: Float, sizePx: Float): CharSequence {
     val maxShift = sizePx * 0.05f * jitter
     val sp = SpannableString(text)
-    for (i in text.indices) {
-        val c = text[i]
-        if (c.isWhitespace()) continue
-        var h = i * -1640531535 xor (c.code * 40503)
+    fun put(start: Int, end: Int, idx: Int, c: Char) {
+        var h = idx * -1640531535 xor (c.code * 40503)
         h = h xor (h ushr 15); h *= 0x2c1b3c6d; h = h xor (h ushr 12)
         val r1 = (h and 0xFF) / 255f; val r2 = ((h shr 8) and 0xFF) / 255f; val r3 = ((h shr 16) and 0xFF) / 255f
-        sp.setSpan(InkSpan(1f - 0.45f * jitter * r1, Math.round((r2 * 2f - 1f) * maxShift), (r3 * 2f - 1f) * 0.08f * jitter), i, i + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        sp.setSpan(InkSpan(1f - 0.45f * jitter * r1, Math.round((r2 * 2f - 1f) * maxShift), (r3 * 2f - 1f) * 0.08f * jitter), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+    var i = 0
+    while (i < text.length) {
+        if (text[i].isWhitespace()) { i++; continue }
+        var e = i; var arabic = false
+        while (e < text.length && !text[e].isWhitespace()) { if (isArabicCh(text[e])) arabic = true; e++ }
+        if (arabic) put(i, e, i, text[i]) else for ((a, b) in clusters(text, i, e)) { if (!isEmojiLike(text, a, b)) put(a, b, a, text[a]) }
+        i = e
+    }
+    return sp
+}
+
+/** Monospace fonts give every Arabic glyph the same fixed width, so the letters can't touch (broken joining).
+ *  For those fonts the Arabic runs are drawn with a proportional Arabic font; Latin text keeps the typewriter face. */
+private var arabicFace: Typeface? = null
+private val monoCache = java.util.WeakHashMap<Typeface, Boolean>()
+
+private fun isMonoTf(tf: Typeface): Boolean = monoCache.getOrPut(tf) {
+    val p = Paint().apply { typeface = tf; textSize = 100f }
+    val a = p.measureText("i"); val b = p.measureText("W")
+    a > 0f && kotlin.math.abs(a - b) < 0.5f
+}
+
+private class ArabicFaceSpan(private val face: Typeface) : MetricAffectingSpan() {
+    override fun updateMeasureState(tp: TextPaint) { tp.typeface = face }
+    override fun updateDrawState(tp: TextPaint) { tp.typeface = face }
+}
+
+private fun applyArabicFace(text: CharSequence, tf: Typeface): CharSequence {
+    val face = arabicFace ?: return text
+    if (text.isEmpty() || !isMonoTf(tf) || text.none { isArabicCh(it) }) return text
+    val sp = if (text is SpannableString) text else SpannableString(text)
+    var i = 0
+    while (i < sp.length) {
+        if (!isArabicCh(sp[i])) { i++; continue }
+        var j = i; var lastAr = i
+        while (j < sp.length && !(sp[j] in 'a'..'z' || sp[j] in 'A'..'Z')) { if (isArabicCh(sp[j])) lastAr = j; j++ }
+        sp.setSpan(ArabicFaceSpan(face), i, lastAr + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        i = lastAr + 1
     }
     return sp
 }
 
 private fun buildLayout(text: CharSequence, tf: Typeface, sizePx: Float, width: Int, color: Int, alpha: Float, jitter: Float = 0f): StaticLayout {
-    val styled = if (jitter > 0.02f && text.isNotEmpty()) inkSpanned(text, jitter, sizePx) else text
+    val styled = applyArabicFace(if (jitter > 0.02f && text.isNotEmpty()) inkSpanned(text, jitter, sizePx) else text, tf)
     val p = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = tf; textSize = sizePx; this.color = color
         this.alpha = (255 * alpha).toInt().coerceIn(70, 255)
@@ -492,6 +572,13 @@ private fun Stage(
         val nearEnd = body.isNotEmpty() && (if (rtlLine) lx < textW * 0.12f else lx > textW * 0.88f)
         val targetX = (marginPx + lx).coerceIn(capHalf, (wPx - capHalf).coerceAtLeast(capHalf))
         val cx = animateFloatAsState(targetX, tween(110), label = "cx")
+
+        // page full -> the rail / carriage / type-bar slide to the middle of the screen; the text stays right above it
+        val padPx = with(density) { 18.dp.toPx() }
+        val sigGapPx = if (signed) wPx * 0.56f * sigBmp.height / sigBmp.width + with(density) { 26.dp.toPx() } else 0f
+        val fullPaperH = constraints.maxHeight.toFloat() - with(density) { (66 + (if (immersive) 0 else 46)).dp.toPx() }
+        val pageFull = body.isNotEmpty() && layout.height > fullPaperH - padPx - sigGapPx - fullPaperH * 0.10f
+        val lowerW by animateFloatAsState(if (pageFull) 1f else 0.001f, tween(500), label = "lowerW")
         val active = playing || recent
         val base = remember(paperColor) { lerp(Color(0xFF32302D), paperColor.scale(0.24f), 0.2f) }
         val lit = remember(paperColor) { lerp(paperColor.scale(0.74f), Color(0xFFC8A06A), 0.4f) }
@@ -605,6 +692,9 @@ private fun Stage(
                     Text(if (signed) t("إزالة التوقيع", "Remove signature") else t("توقيع", "Sign"), color = Color(0xFFEDE3CF), fontSize = 13.sp)
                 }
             }
+            // empty space under the rail when the page is full (tap still opens the keyboard)
+            Spacer(Modifier.weight(lowerW.coerceAtLeast(0.001f)).fillMaxWidth()
+                .pointerInput(Unit) { detectTapGestures(onTap = { tap() }, onLongPress = { long() }) })
         }
     }
 }
@@ -827,7 +917,7 @@ private fun exportPdf(context: Context, n: Note, typefaces: List<Typeface>) {
         val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             typeface = typefaces[n.font.coerceIn(0, typefaces.size - 1)]; textSize = fontSizes[1].toFloat(); color = inkColors[n.ink.coerceIn(0, 3)].toArgb()
         }
-        val full = n.title + "\n\n" + n.body
+        val full = applyArabicFace(n.title + "\n\n" + n.body, paint.typeface)
         val layout = StaticLayout.Builder.obtain(full, 0, full.length, paint, w - 2 * m).setLineSpacing(4f, 1f).setAlignment(Layout.Alignment.ALIGN_NORMAL).build()
         val pageH = h - 2 * m
         val sigBmp = if (n.sign) BitmapFactory.decodeResource(context.resources, R.drawable.signature) else null
